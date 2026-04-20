@@ -1,0 +1,245 @@
+{
+  "name": "OCR Error Detection and Correction",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "Upload Image for OCR Analysis",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "data0",
+              "fieldType": "file"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.3,
+      "position": [
+        -160,
+        256
+      ],
+      "id": "1433c2ab-f558-4212-a951-71f556df265e",
+      "name": "On form submission",
+      "webhookId": "<REDACTED_WEBHOOK_ID>"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse error detection results from first Gemini call\n\nfunction unwrapCodeFence(s = \"\") {\n  const fence = s.match(/```(?:json)?\\s*([\\s\\S]*?)```/i);\n  return fence ? fence[1].trim() : s.trim();\n}\n\nfunction safeParse(maybeJson) {\n  try {\n    return typeof maybeJson === \"string\" ? JSON.parse(maybeJson) : maybeJson;\n  } catch (e) {\n    throw new Error(\"Failed to parse JSON: \" + e.message);\n  }\n}\n\nconst items = $input.all();\nlet combinedText = \"\";\n\nfor (const item of items) {\n  const parts = item?.json?.content?.parts;\n  if (Array.isArray(parts)) {\n    for (const p of parts) {\n      if (typeof p?.text === \"string\") combinedText += \"\\n\" + p.text;\n    }\n  } else {\n    const possible = item?.json?.text || item?.json?.data || item?.json;\n    if (typeof possible === \"string\") combinedText += \"\\n\" + possible;\n  }\n}\n\nconst unwrapped = unwrapCodeFence(combinedText);\n\n// Debug output (in real workflow, you can use console.log, here we attach to output for review)\nlet debugInfo = { unwrapped_text: unwrapped };\n\nlet parsed;\nif (\n  typeof unwrapped === \"string\" &&\n  (unwrapped.trim().startsWith(\"{\") || unwrapped.trim().startsWith(\"[\"))\n) {\n  try {\n    parsed = safeParse(unwrapped);\n  } catch (e) {\n    // Optionally include the error in output for easier troubleshooting\n    return [{json: { error: e.message, debug: debugInfo }}];\n  }\n} else {\n  // If it’s not JSON-looking at all, return an error\n  return [{\n    json: { error: \"Unwrapped text is not valid JSON\", debug: debugInfo }\n  }];\n}\n\nconst extracted_text = Array.isArray(parsed?.extracted_text) ? parsed.extracted_text : [];\nconst errors_and_corrections = Array.isArray(parsed?.errors_and_corrections) ? parsed.errors_and_corrections : [];\nconst summary = parsed?.summary || {};\n\n// Build prompt for second Gemini call\nconst fullText = extracted_text.join(' ');\n\nlet correctionPrompt = `Here is the extracted text from an image:\\n\\n\"${fullText}\"\\n\\n`;\ncorrectionPrompt += `The following errors were detected:\\n\\n`;\n\nerrors_and_corrections.forEach((err, idx) => {\n  correctionPrompt += `${idx + 1}. \"${err.found_text}\" should be \"${err.corrected_text}\" (${err.error_type})\\n`;\n});\n\ncorrectionPrompt += `\\n\\nPlease provide the fully corrected text with ALL errors fixed. Output as a JSON object with this format:\\n`;\ncorrectionPrompt += `{\\n  \"corrected_text\": \"full corrected text here\"\\n}\\n\\n`;\ncorrectionPrompt += `No markdown, no code blocks, just valid JSON.`;\n\nreturn [\n  {\n    json: {\n      original_text: fullText,\n      extracted_text,\n      errors_and_corrections,\n      summary,\n      correction_prompt: correctionPrompt\n      , debug: debugInfo\n    }\n  }\n];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        544,
+        256
+      ],
+      "id": "a0024273-a743-43f6-912c-00a510b2dcb0",
+      "name": "Parse Errors & Build Correction Prompt"
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "models/gemini-3-pro-preview",
+          "mode": "list",
+          "cachedResultName": "models/gemini-3-pro-preview"
+        },
+        "messages": {
+          "values": [
+            {
+              "content": "=Here is the extracted text from an image:\n\n\"{{ $json.original_text }}\"\n\nThe following errors were detected:\n\n{{ $json.errors_and_corrections }}\n\nPlease provide the fully corrected text with ALL errors fixed. Apply every correction from the error list above.\n\nOutput as a JSON object with this exact format:\n{\n  \"corrected_text\": \"full corrected text here with all errors fixed\"\n}\n\nNo markdown, no code blocks, no explanations - just valid JSON starting with { and ending with }."
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1,
+      "position": [
+        976,
+        96
+      ],
+      "id": "08cf40e8-f764-4716-bc58-f63c14bf2349",
+      "name": "Gemini 2: Apply Corrections",
+      "credentials": {
+        "googlePalmApi": {
+          "id": "<REDACTED_CREDENTIAL_ID>", "name": "<REDACTED_CREDENTIAL_NAME>"
+        }
+      },
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse corrected text and format final output\n\nfunction unwrapCodeFence(s = \"\") {\n  const fence = s.match(/```(?:json)?\\s*([\\s\\S]*?)```/i);\n  return fence ? fence[1].trim() : s.trim();\n}\n\nfunction safeParse(maybeJson) {\n  try {\n    return typeof maybeJson === \"string\" ? JSON.parse(maybeJson) : maybeJson;\n  } catch (e) {\n    // If parsing fails, return the raw text\n    return { corrected_text: maybeJson };\n  }\n}\n\n// Get data from both previous nodes\nconst currentItem = $input.first();\nconst allItems = $input.all();\n\n// Get corrected text from Gemini 2\nlet correctedTextRaw = \"\";\nconst parts = currentItem?.json?.content?.parts;\nif (Array.isArray(parts)) {\n  for (const p of parts) {\n    if (typeof p?.text === \"string\") correctedTextRaw += \"\\n\" + p.text;\n  }\n} else {\n  const possible = currentItem?.json?.text || currentItem?.json?.data || currentItem?.json;\n  if (typeof possible === \"string\") correctedTextRaw += \"\\n\" + possible;\n}\n\nconst unwrapped = unwrapCodeFence(correctedTextRaw.trim());\nconst parsed = safeParse(unwrapped);\nconst correctedText = parsed?.corrected_text || unwrapped || correctedTextRaw.trim();\n\n// Get original data from Parse node (need to access it properly)\n// Since we need data from earlier node, we'll look in the item's pairedItem\nconst originalData = currentItem?.pairedItem?.json || {};\nconst originalText = originalData.original_text || '';\nconst extractedTextArray = originalData.extracted_text || [];\nconst errors = originalData.errors_and_corrections || [];\nconst summary = originalData.summary || {};\n\n// Count errors by type\nconst errorsByType = {\n  spelling: 0,\n  grammar: 0,\n  punctuation: 0,\n  spacing: 0,\n  consistency: 0,\n  other: 0\n};\n\nerrors.forEach(err => {\n  const type = (err.error_type || 'other').toLowerCase();\n  if (errorsByType.hasOwnProperty(type)) {\n    errorsByType[type]++;\n  } else {\n    errorsByType.other++;\n  }\n});\n\nreturn [\n  {\n    json: {\n      analysis_summary: {\n        total_text_items: extractedTextArray.length,\n        total_errors_found: errors.length,\n        errors_by_type: errorsByType\n      },\n      original_text: originalText,\n      corrected_text: correctedText,\n      all_errors_detected: errors,\n      gemini_summary: summary,\n      timestamp: new Date().toISOString()\n    }\n  }\n];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1296,
+        256
+      ],
+      "id": "5a3aa017-6891-474d-8138-11eaa21c8750",
+      "name": "Format Final Output"
+    },
+    {
+      "parameters": {
+        "resource": "image",
+        "operation": "analyze",
+        "modelId": {
+          "__rl": true,
+          "value": "models/gemini-3-pro-preview",
+          "mode": "list",
+          "cachedResultName": "models/gemini-3-pro-preview"
+        },
+        "text": "=<prompt>\n<instruction>\n  You are a packaging quality control OCR and language analysis expert.\n  Analyze the packaging image, extract all visible text cleanly (no artifacts, no duplicates, no missing items),\n  and detect every spelling, grammar, spacing, punctuation or any kind of error found in that text.\n</instruction>\n\n<requirements>\n  - Extract every readable word, phrase, number, unit, and symbol from the image.\n  - Include both large and small text (main labels, fine print, legal text, warnings, etc.).\n  - Remove visual noise such as background patterns or partial letters not forming valid text.\n  - Identify all detected errors, describe them briefly, and give corrected versions.\n  - Output must be a valid JSON object starting with { and ending with }.\n  - No markdown, code blocks, or explanations — JSON only.\n</requirements>\n\n<output_format>\n  {\n    \"extracted_text\": [\n      \"List of all clean text fragments and words exactly as seen, in reading order\"\n    ],\n    \"errors_and_corrections\": [\n      {\n        \"error_id\": 1,\n        \"found_text\": \"mispelledWord or sentence\",\n        \"error_type\": \"Spelling | Grammar | Consistency | Punctuation | Spacing\",\n        \"issue_description\": \"Brief explanation of what's wrong\",\n        \"corrected_text\": \"corrected version\",\n        \"location_hint\": \"front panel / warning / fine print\"\n      }\n    ],\n    \"summary\": {\n      \"total_text_items\": 0,\n      \"total_errors_found\": 0,\n      \"spelling_errors\": 0,\n      \"grammar_errors\": 0,\n      \"consistency_errors\": 0,\n      \"spacing_errors\": 0,\n      \"punctuation_errors\": 0,\n      \"confidence_level\": 0,\n      \"notes\": \"\"\n    }\n  }\n</output_format>\n\n<rules>\n  - Always preserve order of extracted text.\n  - Use lowercase/uppercase as it appears on the packaging.\n  - For repeated text (e.g. slogans/logos), include only once if identical.\n  - Use null or empty arrays if nothing found.\n  - Every key must exist in the final JSON.\n</rules>\n\n<start>\n  Begin analysis now. Output only valid JSON — no markdown, no extra text.\n</start>\n</prompt>",
+        "inputType": "binary",
+        "binaryPropertyName": "data0",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1,
+      "position": [
+        336,
+        80
+      ],
+      "id": "fe7fa499-9700-4b4a-aec1-af391fc0168b",
+      "name": "Gemini 1: Detect Errors",
+      "credentials": {
+        "googlePalmApi": {
+          "id": "<REDACTED_CREDENTIAL_ID>", "name": "<REDACTED_CREDENTIAL_NAME>"
+        }
+      },
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "gpt-5.2",
+          "mode": "list",
+          "cachedResultName": "GPT-5.2"
+        },
+        "responses": {
+          "values": [
+            {
+              "content": "=<prompt>\n<instruction>\n  You are a packaging quality control OCR and language analysis expert.\n  Analyze the packaging image, extract all visible text cleanly (no artifacts, no duplicates, no missing items),\n  and detect every spelling, grammar, spacing, punctuation or any kind of error found in that text.\n</instruction>\n\n<requirements>\n  - Extract every readable word, phrase, number, unit, and symbol from the image.\n  - Include both large and small text (main labels, fine print, legal text, warnings, etc.).\n  - Remove visual noise such as background patterns or partial letters not forming valid text.\n  - Identify all detected errors, describe them briefly, and give corrected versions.\n  - Output must be a valid JSON object starting with { and ending with }.\n  - No markdown, code blocks, or explanations — JSON only.\n</requirements>\n\n<output_format>\n  {\n    \"extracted_text\": [\n      \"List of all clean text fragments and words exactly as seen, in reading order\"\n    ],\n    \"errors_and_corrections\": [\n      {\n        \"error_id\": 1,\n        \"found_text\": \"mispelledWord or sentence\",\n        \"error_type\": \"Spelling | Grammar | Consistency | Punctuation | Spacing\",\n        \"issue_description\": \"Brief explanation of what's wrong\",\n        \"corrected_text\": \"corrected version\",\n        \"location_hint\": \"front panel / warning / fine print\"\n      }\n    ],\n    \"summary\": {\n      \"total_text_items\": 0,\n      \"total_errors_found\": 0,\n      \"spelling_errors\": 0,\n      \"grammar_errors\": 0,\n      \"consistency_errors\": 0,\n      \"spacing_errors\": 0,\n      \"punctuation_errors\": 0,\n      \"confidence_level\": 0,\n      \"notes\": \"\"\n    }\n  }\n</output_format>\n\n<rules>\n  - Always preserve order of extracted text.\n  - Use lowercase/uppercase as it appears on the packaging.\n  - For repeated text (e.g. slogans/logos), include only once if identical.\n  - Use null or empty arrays if nothing found.\n  - Every key must exist in the final JSON.\n</rules>\n\n<start>\n  Begin analysis now. Output only valid JSON — no markdown, no extra text.\n</start>\n</prompt>"
+            }
+          ]
+        },
+        "builtInTools": {},
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 2,
+      "position": [
+        16,
+        256
+      ],
+      "id": "dfd35a03-0f4c-434f-aa5e-353425bfb237",
+      "name": "Message a model",
+      "credentials": {
+        "openAiApi": {
+          "id": "<REDACTED_CREDENTIAL_ID>", "name": "<REDACTED_CREDENTIAL_NAME>"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "gpt-5.2-chat-latest",
+          "mode": "list",
+          "cachedResultName": "GPT-5.2-CHAT-LATEST"
+        },
+        "responses": {
+          "values": [
+            {
+              "content": "=Here is the extracted text from an image:\n\n\"{{ $json.original_text }}\"\n\nThe following errors were detected:\n\n{{ $json.errors_and_corrections }}\n\nPlease provide the fully corrected text with ALL errors fixed. Apply every correction from the error list above.\n\nOutput as a JSON object with this exact format:\n{\n  \"corrected_text\": \"full corrected text here with all errors fixed\"\n}\n\nNo markdown, no code blocks, no explanations - just valid JSON starting with { and ending with }."
+            }
+          ]
+        },
+        "builtInTools": {},
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 2,
+      "position": [
+        752,
+        256
+      ],
+      "id": "65238099-90ff-496f-9b1f-a9477b0f6a3e",
+      "name": "Message a model1",
+      "credentials": {
+        "openAiApi": {
+          "id": "<REDACTED_CREDENTIAL_ID>", "name": "<REDACTED_CREDENTIAL_NAME>"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "On form submission": {
+      "main": [
+        [
+          {
+            "node": "Message a model",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Errors & Build Correction Prompt": {
+      "main": [
+        [
+          {
+            "node": "Message a model1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini 2: Apply Corrections": {
+      "main": [
+        []
+      ]
+    },
+    "Gemini 1: Detect Errors": {
+      "main": [
+        []
+      ]
+    },
+    "Message a model": {
+      "main": [
+        [
+          {
+            "node": "Parse Errors & Build Correction Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Message a model1": {
+      "main": [
+        [
+          {
+            "node": "Format Final Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "pinData": {},
+  "triggerCount": 0,
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}
